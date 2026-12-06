@@ -1,0 +1,504 @@
+// Script.html: โค้ด JavaScript ของหน้าเว็บ (ไม่ต้องมีแท็กครอบ Code.gs จะครอบให้เอง)
+{
+const $ = id => document.getElementById(id);
+const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const num = v => { const m = String(v ?? '').replace(/,/g,'').match(/-?\d+(\.\d+)?/); return m ? Number(m[0]) : null; };
+const fmt = n => n == null ? '–' : Number(n).toLocaleString('th-TH', {maximumFractionDigits: 1});
+const TH_M = ['ม.ค.','ก.พ.','มี.ค.','เม.ย.','พ.ค.','มิ.ย.','ก.ค.','ส.ค.','ก.ย.','ต.ค.','พ.ย.','ธ.ค.'];
+const thDate = iso => { const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(iso || ''); return m ? `${+m[3]} ${TH_M[m[2]-1]} ${+m[1]+543}` : '–'; };
+const todayISO = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`; };
+const LIVE = typeof google !== 'undefined' && google.script && google.script.run;
+let HAS_MAP = typeof L !== 'undefined';
+// โหลดฟอนต์และ Leaflet (แผนที่) จากอินเทอร์เน็ต
+function addCss(href) { const l = document.createElement('link'); l.rel = 'stylesheet'; l.href = href; document.head.appendChild(l); }
+function addJs(src) { return new Promise(res => { const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = res; document.head.appendChild(s); setTimeout(res, 8000); }); }
+addCss('https://fonts.googleapis.com/css2?family=Sarabun:wght@300;400;500;600;700&display=swap');
+addCss('https://unpkg.com/leaflet@1.9.4/dist/leaflet.css');
+const S = { sites: [], causeCats: [], records: [], uploads: [], user: null, token: null };
+try { S.token = sessionStorage.getItem('pb_token'); } catch (e) {}
+const isAdmin = () => !!S.user && S.user.role === 'admin';
+const DEMO_UP = [];
+const REPAIR_KEYS = ['repair_by','repair_type','cost_material','cost_labor','cost_equipment','cost_other','repair_hours','water_loss_m3'];
+const VIEWS = ['form','repair','dashboard','docs'];
+
+function categorize(t) {
+  t = String(t || '').toLowerCase();
+  if (!t) return 'อื่นๆ';
+  if (/ก่อสร้าง|รถ|แบ็กโฮ|แบคโฮ|hdd|เหยียบ|การไฟฟ้า|ผรม|อุบัติเหตุ/.test(t)) return 'บุคคลภายนอก/งานก่อสร้าง';
+  if (/ดินทรุด|ทรุด|หิน|กดทับ|manhole|บิดตัว/.test(t)) return 'ดินทรุด/แรงกดทับ';
+  if (/เชื่อม|ตะเข็บ/.test(t)) return 'รอยเชื่อมแตก';
+  if (/ประตูน้ำ|วาล์ว|valve/.test(t)) return 'ประตูน้ำ/วาล์วชำรุด';
+  if (/สามทาง|สตับ|stub|ข้อต่อ|ข้องอ|ข้อลด|ยีโบ|ประกับ|แคล้ม|แคลม|หน้าจาน|หน้าแปลน|น็อต|ปะเก็น|ประเก็น|เฟล็กซ์|flex/.test(t)) return 'ข้อต่อ/อุปกรณ์ต่อท่อชำรุด';
+  if (/ผุ|สนิม|กัดกร่อน|กร่อน/.test(t)) return 'ท่อผุ/กัดกร่อน';
+  if (/เสื่อม|อายุ|นาน|การใช้งาน/.test(t)) return 'เสื่อมสภาพตามอายุ';
+  return 'อื่นๆ';
+}
+
+// ---------- data layer: Apps Script or preview ----------
+function api(fn, arg) {
+  if (LIVE) return new Promise((res, rej) => google.script.run.withSuccessHandler(res).withFailureHandler(e => rej(e && e.message ? e : new Error(String(e))))[fn](arg));
+  if (fn === 'login') {
+    const em = String(arg.email || '').trim().toLowerCase();
+    const demoUsers = { 'admin1@example.com': ['admin','ALL','AMS'], 'admin2@example.com': ['admin','ALL','ENS'], 'bpo@demo': ['user','BPO','เจ้าหน้าที่ BPO (ตัวอย่าง)'] };
+    const u = demoUsers[em];
+    if (!u || arg.password !== '1234') return Promise.reject(new Error('อีเมลหรือรหัสผ่านไม่ถูกต้อง'));
+    S.user = { email: em, role: u[0], site: u[1], name: u[2] };
+    return api('getAppData', 'demo').then(data => ({ token: 'demo', data }));
+  }
+  if (fn === 'logout') return Promise.resolve(true);
+  if (fn === 'getAppData') {
+    if (!S.user || arg !== 'demo') return Promise.reject(new Error('SESSION: กรุณาเข้าสู่ระบบใหม่'));
+    const mine = o => isAdmin() || o.site === S.user.site;
+    const cats = ['ท่อผุ/กัดกร่อน','เสื่อมสภาพตามอายุ','ข้อต่อ/อุปกรณ์ต่อท่อชำรุด','รอยเชื่อมแตก','ประตูน้ำ/วาล์วชำรุด','ดินทรุด/แรงกดทับ','บุคคลภายนอก/งานก่อสร้าง','อื่นๆ'];
+    const sites = [['BCN','นิคมอุตสาหกรรมบางชัน',13.8008,100.7053],['BPL','นิคมอุตสาหกรรมบางพลี',13.57617,100.79713],['BPO','นิคมอุตสาหกรรมบางปู',13.545556,100.659444],['LCB','นิคมอุตสาหกรรมแหลมฉบัง',13.0858,100.9061],['LKB','นิคมอุตสาหกรรมลาดกระบัง',13.7682,100.80234],['LPN','นิคมอุตสาหกรรมลำพูน',18.59133,99.05128],['MTP','นิคมอุตสาหกรรมมาบตาพุด',12.6841,101.1444],['SMK','นิคมอุตสาหกรรมสมุทรสาคร',13.557786,100.231737],['KKI','นิคมอุตสาหกรรมแก่งคอย',14.6094,101.0118],['PCT','นิคมอุตสาหกรรมพิจิตร',16.575278,100.160833],['SKL','นิคมอุตสาหกรรมภาคใต้ (ฉลุง)',7.008132,100.359832],['NKL','นิคมอุตสาหกรรมนครหลวง',14.368,100.584],['SKW','นิคมอุตสาหกรรมสระแก้ว',13.6841,102.502],['SKD','นิคมอุตสาหกรรมสงขลา (สะเดา)',6.535,100.419]].map(([code, name, lat, lng]) => ({ code, name, lat, lng }));
+    const records = (window.DEMO_ROWS || []).map(r => ({ site:r[0], ref:r[1], date:r[2], location:r[3], size_mm:r[4], material:r[5], cause:r[6], cause_cat:categorize(r[6]),
+      budget:r[7], status: r[8] === 1 ? 'ปิดงาน' : r[8] === 0 ? 'รอดำเนินการ' : '', repeat: r[9] ? 'เคย' : 'ไม่เคย', repeat_count:r[9], water_loss_m3:r[10], lat:'', lng:'' }));
+    if (!DEMO_UP.length) records.filter(r => r.status === 'ปิดงาน').slice(0, 6).forEach((r, i) =>
+      DEMO_UP.push({ uploaded_at: r.date, site: r.site, ref: r.ref, file_name: `ตัวอย่างไฟล์ ${i + 1}.pdf`, url: '#', source: 'ตัวอย่าง' }));
+    return Promise.resolve({ user: S.user, sites: sites.filter(mine), causeCats: cats, records: records.filter(mine), uploads: DEMO_UP.filter(mine) });
+  }
+  if (fn === 'saveRecord') {
+    const rec = Object.assign({}, arg); delete rec.fileData;
+    if (!rec.ref) { const be = +rec.date.slice(0,4) + 543; const n = S.records.filter(r => r.ref.startsWith(rec.site+'-') && r.ref.endsWith('/'+be)).length + 1; rec.ref = `${rec.site}-${String(n).padStart(3,'0')}/${be}`; S.records.push(rec); }
+    else Object.assign(S.records.find(r => r.ref === rec.ref) || {}, rec);
+    if (!rec.status) rec.status = 'รอดำเนินการ';
+    return Promise.resolve({ ok: true, ref: rec.ref, local: true });
+  }
+  if (fn === 'saveRepair') {
+    const r = S.records.find(x => x.ref === arg.ref);
+    if (!r) return Promise.reject(new Error('ต้องเลือกงานจากการแจ้งเหตุครั้งแรก'));
+    REPAIR_KEYS.concat(['status']).forEach(k => r[k] = arg[k] || '');
+    if (arg.fileName) DEMO_UP.push({ uploaded_at: todayISO(), site: r.site, ref: r.ref, file_name: arg.fileName, url: '#', source: 'webapp' });
+    return Promise.resolve({ ok: true, ref: r.ref, status: r.status, local: true });
+  }
+}
+
+function toast(msg, err) {
+  const t = document.createElement('div');
+  t.className = 'fp-toast' + (err ? ' fp-toast--error' : ''); t.setAttribute('role', err ? 'alert' : 'status');
+  t.innerHTML = '<span class="fp-toast__strip"></span><span></span>'; t.lastChild.textContent = msg;
+  $('toasts').appendChild(t); setTimeout(() => t.remove(), err ? 7000 : 4000);
+}
+
+// ---------- tabs ----------
+function show(view) {
+  if (!VIEWS.includes(view)) view = 'form';
+  VIEWS.forEach(v => { const on = v === view; $('tab-'+v).setAttribute('aria-selected', on); $('tab-'+v).tabIndex = on ? 0 : -1; $('view-'+v).hidden = !on; });
+  if (view === 'dashboard') { renderDash(); setTimeout(() => dmap && dmap.invalidateSize(), 50); }
+  else if (view === 'repair') renderPending();
+  else if (view === 'docs') renderDocs();
+  else setTimeout(() => fmap && fmap.invalidateSize(), 50);
+  try { if (location.hash !== '#'+view) history.replaceState(null, '', '#'+view); } catch (e) {}
+}
+VIEWS.forEach(v => $('tab-'+v).onclick = () => show(v));
+document.querySelector('.fp-tabs').addEventListener('keydown', e => {
+  if (e.key !== 'ArrowRight' && e.key !== 'ArrowLeft') return;
+  const cur = VIEWS.findIndex(v => $('tab-'+v).getAttribute('aria-selected') === 'true');
+  const d = VIEWS[(cur + (e.key === 'ArrowRight' ? 1 : VIEWS.length - 1)) % VIEWS.length];
+  show(d); $('tab-'+d).focus();
+});
+
+// ---------- form ----------
+const F = $('f');
+let fmap = null, fpin = null;
+function initFormMap() {
+  if (!HAS_MAP) { $('fmap').innerHTML = '<p class="empty">โหลดแผนที่ไม่ได้ กรอกหรือวางพิกัดด้านล่างแทน</p>'; return; }
+  const c = siteCenter($('site').value);
+  fmap = c ? L.map('fmap').setView(c, 14) : L.map('fmap').setView([13.6, 100.7], 6);
+  L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(fmap);
+  fmap.on('click', e => setCoord(e.latlng.lat, e.latlng.lng, true));
+}
+function setCoord(lat, lng, fromMap) {
+  $('lat').value = lat.toFixed(6); $('lng').value = lng.toFixed(6); $('e-coord').hidden = true;
+  if (!fmap) return;
+  if (fpin) fpin.setLatLng([lat, lng]); else fpin = L.circleMarker([lat, lng], { radius: 10, color: '#1a1a1a', weight: 3, fillColor: '#f2672e', fillOpacity: 1 }).addTo(fmap);
+  if (!fromMap) fmap.setView([lat, lng], 17);
+}
+function coordErr(m) { $('e-coord').textContent = m; $('e-coord').hidden = false; }
+function readCoordInputs() {
+  const lat = num($('lat').value), lng = num($('lng').value);
+  if (lat == null && lng == null) return true;
+  if (lat == null || lng == null || lat < 5 || lat > 21 || lng < 97 || lng > 106) { coordErr('พิกัดไม่อยู่ในประเทศไทย ตรวจสอบละติจูด 5–21 และลองจิจูด 97–106'); return false; }
+  setCoord(lat, lng); return true;
+}
+['lat','lng'].forEach(id => $(id).addEventListener('change', readCoordInputs));
+$('paste').addEventListener('input', e => {
+  const m = e.target.value.match(/(-?\d{1,2}\.\d+)\s*[, ]\s*(-?\d{2,3}\.\d+)/);
+  if (m) { $('lat').value = m[1]; $('lng').value = m[2]; if (readCoordInputs()) toast('ใส่พิกัดแล้ว'); }
+});
+$('gps').onclick = () => {
+  if (!navigator.geolocation) return coordErr('อุปกรณ์นี้ไม่รองรับ GPS ให้แตะบนแผนที่แทน');
+  $('gps').disabled = true; $('gps').textContent = 'กำลังหาตำแหน่ง…';
+  navigator.geolocation.getCurrentPosition(p => { setCoord(p.coords.latitude, p.coords.longitude); done(); toast(`ได้พิกัดแล้ว (คลาดเคลื่อน ±${Math.round(p.coords.accuracy)} ม.)`); },
+    () => { done(); coordErr('ดึงตำแหน่งไม่ได้ ตรวจว่าเปิด GPS และอนุญาตให้เบราว์เซอร์ใช้ตำแหน่ง หรือแตะบนแผนที่แทน'); },
+    { enableHighAccuracy: true, timeout: 15000 });
+  function done() { $('gps').disabled = false; $('gps').textContent = 'ใช้ตำแหน่งปัจจุบัน (GPS)'; }
+};
+F.querySelectorAll('input[name=repeat]').forEach(r => r.onchange = () => { $('repWrap').hidden = F.repeat.value !== 'เคย'; });
+$('cause').addEventListener('blur', () => { if (!$('cause_cat').value && $('cause').value.trim()) $('cause_cat').value = categorize($('cause').value); });
+$('site').onchange = () => {
+  $('e-site').hidden = true; $('site').removeAttribute('aria-invalid');
+  const c = siteCenter($('site').value);
+  if (fmap && c && !fpin) fmap.setView(c, 14); // ซูมไปที่นิคมฯ ของหน่วยงานที่เลือก
+};
+
+// แก้ไขข้อมูลที่แจ้งไว้ (เปิดจากตารางใน Dashboard)
+function loadIncident(r) {
+  clearForm();
+  $('site').value = r.site;
+  ['date','time','location','reporter','lat','lng','size_mm','material','repeat_count','cause','fix','budget'].forEach(k => { if (F[k]) F[k].value = r[k] ?? ''; });
+  $('cause_cat').value = r.cause_cat || categorize(r.cause);
+  F.querySelectorAll('input[name=repeat]').forEach(i => i.checked = i.value === (r.repeat || 'ไม่เคย'));
+  $('repWrap').hidden = r.repeat !== 'เคย';
+  $('ref').value = r.ref; $('refShow').textContent = r.ref;
+  $('refHint').textContent = `กำลังแก้ไขเลขที่ ${r.ref} (ผลการซ่อมไม่ถูกแก้)`;
+  $('save').textContent = 'บันทึกการแก้ไข';
+  if (num(r.lat) != null && num(r.lng) != null) setCoord(num(r.lat), num(r.lng));
+}
+function clearForm() {
+  F.reset(); $('ref').value = ''; $('refShow').textContent = '';
+  $('refHint').textContent = 'ระบบออกเลขให้อัตโนมัติเมื่อกดบันทึก'; $('save').textContent = 'บันทึก';
+  $('date').value = todayISO(); $('repWrap').hidden = true;
+  F.querySelectorAll('.fp-field__error').forEach(e => e.hidden = true); F.querySelectorAll('[aria-invalid]').forEach(e => e.removeAttribute('aria-invalid'));
+  if (fpin) { fpin.remove(); fpin = null; }
+}
+$('clearBtn').onclick = () => clearForm();
+
+function readFile(f) {
+  return new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).split(',')[1]); r.onerror = rej; r.readAsDataURL(f); });
+}
+F.addEventListener('submit', async e => {
+  e.preventDefault();
+  let bad = null;
+  [['site','e-site'],['date','e-date'],['location','e-location'],['cause_cat','e-cause_cat']].forEach(([id, er]) => {
+    const empty = !$(id).value.trim(); $(er).hidden = !empty; empty ? $(id).setAttribute('aria-invalid', 'true') : $(id).removeAttribute('aria-invalid');
+    if (empty && !bad) bad = $(id);
+  });
+  if (!readCoordInputs() && !bad) bad = $('lat');
+  if (bad) { bad.focus(); toast('กรอกช่องที่มีเครื่องหมาย * ให้ครบ', true); return; }
+  const data = Object.fromEntries(new FormData(F).entries());
+  const editing = !!data.ref, label = $('save').textContent;
+  $('save').disabled = true; $('save').textContent = 'กำลังบันทึก…';
+  try {
+    data._token = S.token;
+    const r = await api('saveRecord', data);
+    toast((editing ? `แก้ไขเลขที่ ${r.ref} แล้ว` : `แจ้งเหตุแล้ว เลขที่ ${r.ref} เมื่อซ่อมเสร็จให้กรอกผลในแท็บ "บันทึกผลการซ่อม"`) + (r.local ? ' (พรีวิว ไม่ได้ส่งไปที่ชีต)' : ''));
+    await reload(); clearForm(); $('site').value = data.site;
+  } catch (err) { if (/^SESSION/.test(String(err.message))) return showLogin('หมดเวลาใช้งาน กรุณาเข้าสู่ระบบใหม่ (ข้อมูลที่กรอกยังไม่ถูกบันทึก)'); toast('บันทึกไม่สำเร็จ: ' + (err.message || err), true); $('save').textContent = label; }
+  finally { $('save').disabled = false; if ($('save').textContent === 'กำลังบันทึก…') $('save').textContent = 'บันทึก'; }
+});
+
+// ---------- บันทึกผลการซ่อม (อ้างอิงการแจ้งเหตุครั้งแรก) ----------
+const R = $('r');
+const isPending = r => r.status !== 'ปิดงาน';
+const needsResult = r => r.status === 'รอดำเนินการ' && !r.repair_type;
+const daysOpen = r => { const t = Date.parse(r.date); return isNaN(t) ? null : Math.max(0, Math.floor((Date.now() - t) / 864e5)); };
+const shortLoc = r => String(r.location || '').slice(0, 45);
+
+function fillRepairOptions(keep) {
+  const site = $('rSite').value, cur = keep ? $('rRef').value : '';
+  const list = S.records.filter(r => isPending(r) && (!site || r.site === site)).sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  $('rRef').innerHTML = '<option value="">เลือกเลขที่แจ้งเหตุ (' + list.length + ' งานค้าง)</option>' +
+    list.map(r => `<option value="${esc(r.ref)}">${esc(r.ref)} · ${esc(thDate(r.date))} · ${esc(shortLoc(r))}${r.status ? '' : ' (ไม่ระบุสถานะ)'}</option>`).join('');
+  if (cur) {
+    if (![...$('rRef').options].some(o => o.value === cur)) { const r = S.records.find(x => x.ref === cur); if (r) $('rRef').insertAdjacentHTML('beforeend', `<option value="${esc(r.ref)}">${esc(r.ref)} (ปิดงานแล้ว)</option>`); }
+    $('rRef').value = cur;
+  }
+}
+function renderPending() {
+  const list = S.records.filter(needsResult).sort((a, b) => String(a.date).localeCompare(String(b.date)));
+  const na = S.records.filter(r => !r.status).length;
+  $('pendN').textContent = list.length; $('pendN').hidden = !list.length;
+  $('pendNote').textContent = list.length ? `${list.length} งาน เรียงจากแจ้งนานที่สุด` : '';
+  $('pendList').innerHTML = list.length ? list.slice(0, 50).map(r => {
+    const d = daysOpen(r);
+    return `<li style="display:flex;gap:12px;align-items:center;justify-content:space-between"><span><b>${esc(r.ref)}</b> ${d != null ? `<span class="fp-badge ${d > 7 ? 'b-open' : 'b-na'}">${d} วัน</span>` : ''}<br>${esc(shortLoc(r))}<br><span class="hint">แจ้ง ${esc(thDate(r.date))}${r.reporter ? ' · ' + esc(r.reporter) : ''}</span></span>
+      <button type="button" class="fp-btn fp-btn--gold fp-btn--sm" data-pick="${esc(r.ref)}">กรอกผลซ่อม</button></li>`;
+  }).join('') + (list.length > 50 ? `<li class="hint">และอีก ${list.length - 50} งาน เลือกได้จากช่องด้านล่าง</li>` : '')
+    : '<li>ไม่มีงานค้างกรอกผลซ่อม 🎉</li>' + (na ? `<li class="hint">ข้อมูลเก่า ${na} รายการไม่ระบุสถานะ เลือกจากช่องด้านล่างได้ถ้าต้องการปิดงาน</li>` : '');
+}
+function pickRepair(ref) {
+  const r = S.records.find(x => x.ref === ref); if (!r) return;
+  show('repair'); $('rSite').value = ''; fillRepairOptions(false);
+  if (![...$('rRef').options].some(o => o.value === ref)) $('rRef').insertAdjacentHTML('beforeend', `<option value="${esc(r.ref)}">${esc(r.ref)} (ปิดงานแล้ว)</option>`);
+  $('rRef').value = ref; showOrigin();
+  $('h2a').scrollIntoView({ behavior: 'smooth', block: 'start' });
+}
+function showOrigin() {
+  const r = S.records.find(x => x.ref === $('rRef').value);
+  R.querySelectorAll('input[type=radio]').forEach(i => i.checked = false);
+  REPAIR_KEYS.forEach(k => { if (R[k] && R[k].type !== undefined && !R[k].length) R[k].value = ''; });
+  $('file').value = ''; $('fileHint').textContent = '';
+  if (!r) { $('origin').innerHTML = '<p class="hint" style="margin:0">เลือกงานเพื่อดูรายละเอียดที่แจ้งไว้</p>'; R.querySelector('input[name=status][value=รอดำเนินการ]').checked = true; return; }
+  $('e-rRef').hidden = true; $('rRef').removeAttribute('aria-invalid');
+  const row = (k, v) => v ? `<div><span class="hint">${k}</span><br><b>${esc(v)}</b></div>` : '';
+  $('origin').innerHTML = `<article class="fp-card" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:12px">
+    ${row('เลขที่', r.ref)}${row('หน่วยงาน', r.site)}${row('วันที่แจ้ง', thDate(r.date) + (r.time ? ' ' + r.time + ' น.' : ''))}${row('ผู้แจ้ง', r.reporter)}
+    ${row('สถานที่', r.location)}${row('พิกัด', r.lat && r.lng ? r.lat + ', ' + r.lng : '')}${row('ท่อ', [r.size_mm && r.size_mm + ' mm', r.material].filter(Boolean).join(' '))}
+    ${row('สาเหตุ', [r.cause_cat, r.cause].filter(Boolean).join(' · '))}${row('วิธีแก้ไขเบื้องต้น', r.fix)}${row('งบประมาณการ', num(r.budget) != null ? fmt(num(r.budget)) + ' บาท' : '')}
+    ${filesOf(r.ref).length ? `<div><span class="hint">ไฟล์ที่อัปโหลดแล้ว (${filesOf(r.ref).length})</span><br>${filesOf(r.ref).map(fileLink).join('<br>')}</div>` : ''}</article>`;
+  REPAIR_KEYS.forEach(k => { const el = R.querySelector(`input[name=${k}]:not([type=radio])`); if (el) el.value = r[k] ?? ''; });
+  ['repair_by','repair_type'].forEach(k => R.querySelectorAll(`input[name=${k}]`).forEach(i => i.checked = i.value === r[k]));
+  R.querySelectorAll('input[name=status]').forEach(i => i.checked = i.value === (r.status === 'ปิดงาน' ? 'ปิดงาน' : 'รอดำเนินการ'));
+}
+$('rSite').onchange = () => { fillRepairOptions(false); showOrigin(); };
+$('rRef').onchange = showOrigin;
+$('pendList').addEventListener('click', e => { const b = e.target.closest('button[data-pick]'); if (b) pickRepair(b.dataset.pick); });
+$('file').onchange = () => { const f = $('file').files[0]; $('fileHint').textContent = f ? `${f.name} · ${(f.size/1048576).toFixed(1)} MB` : ''; };
+$('rClear').onclick = () => { $('rRef').value = ''; showOrigin(); };
+R.addEventListener('submit', async e => {
+  e.preventDefault();
+  if (!$('rRef').value) { $('e-rRef').hidden = false; $('rRef').setAttribute('aria-invalid', 'true'); $('rRef').focus(); toast('เลือกงานจากการแจ้งเหตุครั้งแรกก่อน', true); return; }
+  const data = Object.fromEntries(new FormData(R).entries());
+  const file = $('file').files[0];
+  if (file) {
+    if (file.size > 10 * 1048576) { toast('ไฟล์ใหญ่เกิน 10 MB ลดขนาดไฟล์ก่อนแนบ', true); return; }
+    data.fileData = await readFile(file); data.fileName = file.name; data.fileType = file.type;
+  }
+  $('rSave').disabled = true; $('rSave').textContent = 'กำลังบันทึก…';
+  try {
+    data._token = S.token;
+    const r = await api('saveRepair', data);
+    toast(`บันทึกผลซ่อม ${r.ref} แล้ว · ${r.status === 'ปิดงาน' ? 'ปิดงาน' : 'ยังไม่ปิดงาน'}` + (r.local ? ' (พรีวิว ไม่ได้ส่งไปที่ชีต)' : ''));
+    await reload(); $('rRef').value = ''; showOrigin(); renderPending();
+  } catch (err) { if (/^SESSION/.test(String(err.message))) return showLogin('หมดเวลาใช้งาน กรุณาเข้าสู่ระบบใหม่ (ข้อมูลที่กรอกยังไม่ถูกบันทึก)'); toast('บันทึกไม่สำเร็จ: ' + (err.message || err), true); }
+  finally { $('rSave').disabled = false; $('rSave').textContent = 'บันทึกผลการซ่อม'; }
+});
+
+// ---------- dashboard ----------
+let dmap = null, dlayer = null, page = 0;
+const PER = 20;
+const cost = r => { const s = ['cost_material','cost_labor','cost_equipment','cost_other'].reduce((a, k) => a + (num(r[k]) || 0), 0); return s || null; };
+function filtered() {
+  const site = $('fSite').value, y = $('fYear').value;
+  return S.records.filter(r => (!site || r.site === site) && (!y || (r.date && +r.date.slice(0,4) + 543 === +y)));
+}
+function bars(el, pairs, cls, total) {
+  const max = Math.max(1, ...pairs.map(p => p[1]));
+  el.innerHTML = pairs.length ? pairs.map(([k, v]) => `<div><div class="bar-l"><span>${esc(k)}</span><b>${fmt(v)}${total ? ` · ${Math.round(v*100/total)}%` : ''}</b></div>
+    <div class="fp-progress ${cls}" role="img" aria-label="${esc(k)} ${v}"><div class="fp-progress__fill" style="width:${v*100/max}%"></div></div></div>`).join('') : '<p class="empty">ไม่มีข้อมูล</p>';
+}
+const countBy = (rs, f) => Object.entries(rs.reduce((a, r) => { const k = f(r); a[k] = (a[k] || 0) + 1; return a; }, {})).sort((a, b) => b[1] - a[1]);
+function sizeClass(r) { const s = num(r.size_mm); if (s == null) return 'ไม่ระบุขนาด'; if (s <= 63) return '≤ 63 mm'; if (s <= 110) return '64–110 mm'; if (s <= 200) return '111–200 mm'; if (s <= 315) return '201–315 mm'; return '> 315 mm'; }
+
+function renderDash() {
+  const rs = filtered();
+  const costs = rs.map(cost).filter(v => v != null), water = rs.map(r => num(r.water_loss_m3)).filter(v => v != null), budg = rs.map(r => num(r.budget)).filter(v => v != null);
+  const open = rs.filter(r => r.status === 'รอดำเนินการ').length, na = rs.filter(r => !r.status).length;
+  const k = [
+    ['จำนวนเหตุ', fmt(rs.length), `${new Set(rs.map(r => r.site)).size} หน่วยงาน`],
+    ['งานรอดำเนินการ', fmt(open), na ? `ไม่ระบุสถานะ ${na} รายการ` : 'ที่ยังไม่ปิดงาน'],
+    ['ค่าซ่อมจริง (บาท)', costs.length ? fmt(costs.reduce((a, b) => a + b, 0)) : '–', `จาก ${costs.length} รายการที่กรอกผลซ่อม`],
+    ['งบประมาณการ (บาท)', budg.length ? fmt(budg.reduce((a, b) => a + b, 0)) : '–', `จาก ${budg.length} รายการ`],
+    ['น้ำสูญเสีย (ลบ.ม.)', water.length ? fmt(water.reduce((a, b) => a + b, 0)) : '–', `จาก ${water.length} รายการที่ระบุ`]
+  ];
+  $('kpis').innerHTML = k.map(([t, v, m]) => `<article class="fp-card"><h3 class="fp-card__title">${t}</h3><p class="fp-card__metric">${v}</p><p class="fp-card__meta">${esc(m)}</p></article>`).join('');
+  bars($('bySite'), countBy(rs, r => r.site), '', rs.length);
+  bars($('byCause'), countBy(rs, r => r.cause_cat || categorize(r.cause)), 'fp-progress--gold', rs.length);
+  bars($('byMat'), countBy(rs, r => r.material || 'ไม่ระบุชนิด'), 'fp-progress--green', rs.length);
+  const order = ['≤ 63 mm','64–110 mm','111–200 mm','201–315 mm','> 315 mm','ไม่ระบุขนาด'];
+  bars($('bySize'), countBy(rs, sizeClass).sort((a, b) => order.indexOf(a[0]) - order.indexOf(b[0])), '', rs.length);
+  const reps = rs.filter(r => r.repeat === 'เคย').sort((a, b) => String(b.date).localeCompare(a.date));
+  $('repN').textContent = reps.length;
+  $('repeats').innerHTML = reps.length ? reps.slice(0, 30).map(r => `<li><b>${esc(r.ref)}</b> · ครั้งที่ ${esc(r.repeat_count || '?')}<br>${esc(r.location)}<br><span class="hint">${esc(thDate(r.date))} · ${esc(r.cause)}</span></li>`).join('') : '<li>ไม่มีจุดที่แตกซ้ำในช่วงนี้</li>';
+  drawMonthly(rs); drawMap(rs); page = 0; renderTable();
+}
+
+function monthsOf(rs) {
+  const y = $('fYear').value;
+  if (y) return Array.from({length: 12}, (_, i) => `${y - 543}-${String(i+1).padStart(2,'0')}`);
+  const ds = rs.map(r => r.date).filter(Boolean).sort(); if (!ds.length) return [];
+  const out = []; let [yy, mm] = ds[0].split('-').map(Number); const [ey, em] = ds[ds.length-1].split('-').map(Number);
+  while (yy < ey || (yy === ey && mm <= em)) { out.push(`${yy}-${String(mm).padStart(2,'0')}`); if (++mm > 12) { mm = 1; yy++; } }
+  return out;
+}
+const monthlyEl = $('monthly');
+let lastRs = [];
+function drawMonthly(rs) {
+  lastRs = rs;
+  const ms = monthsOf(rs), cnt = ms.map(m => rs.filter(r => (r.date || '').startsWith(m)).length);
+  const W = monthlyEl.clientWidth, H = monthlyEl.clientHeight;
+  if (!ms.length || !W) { monthlyEl.innerHTML = '<p class="empty">ไม่มีข้อมูล</p>'; return; }
+  const max = Math.max(1, ...cnt), pl = 32, pb = 40, pt = 22, bw = (W - pl) / ms.length, narrow = W < 520;
+  const step = Math.max(1, Math.ceil(max / 4)), ticks = []; for (let t = 0; t <= max; t += step) ticks.push(t);
+  const y = v => pt + (H - pt - pb) * (1 - v / max);
+  let svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="จำนวนเหตุรายเดือน">`;
+  ticks.forEach(t => svg += `<line x1="${pl}" x2="${W}" y1="${y(t)}" y2="${y(t)}" stroke="#e2dad1" stroke-width="1"/><text x="${pl-8}" y="${y(t)+4}" text-anchor="end" font-size="12" font-weight="500" fill="#8e877f">${t}</text>`);
+  ms.forEach((m, i) => {
+    const x = pl + i * bw + bw * .15, w = Math.max(2, bw * .7), mo = +m.slice(5), yr = +m.slice(0,4) + 543;
+    if (cnt[i]) svg += `<rect x="${x}" y="${y(cnt[i])}" width="${w}" height="${H - pb - y(cnt[i])}" rx="${Math.min(6, w/3)}" fill="${cnt[i] === max ? '#f2672e' : '#1a1a1a'}"><title>${TH_M[mo-1]} ${yr}: ${cnt[i]} เหตุ</title></rect>`;
+    if (cnt[i] && bw > 18) svg += `<text x="${x + w/2}" y="${y(cnt[i]) - 6}" text-anchor="middle" font-size="12" font-weight="600" fill="#1a1a1a">${cnt[i]}</text>`;
+    const every = narrow ? Math.ceil(ms.length / 6) : Math.ceil(ms.length / 14);
+    if (i % every === 0) svg += `<text x="${x + w/2}" y="${H - pb + 18}" text-anchor="middle" font-size="12" font-weight="500" fill="#5c5650">${TH_M[mo-1]}</text>` + ((mo === 1 || i === 0) ? `<text x="${x + w/2}" y="${H - pb + 34}" text-anchor="middle" font-size="11" font-weight="500" fill="#8e877f">${String(yr).slice(2)}</text>` : '');
+  });
+  monthlyEl.innerHTML = svg + `<line x1="${pl}" x2="${W}" y1="${H-pb}" y2="${H-pb}" stroke="#1a1a1a" stroke-width="2"/></svg>`;
+}
+const mro = new ResizeObserver(() => { if (!$('view-dashboard').hidden) drawMonthly(lastRs); }); mro.observe(monthlyEl);
+
+const MAT_C = { HDPE: '#6e9ce6', Steel: '#d63b2f', PVC: '#2f8a3a', DI: '#f3c36b' };
+// จุดกึ่งกลางนิคมฯ จากชีต Sites
+function siteCenter(code) { const s = S.sites.find(x => x.code === code); return s && num(s.lat) != null && num(s.lng) != null ? [num(s.lat), num(s.lng)] : null; }
+let slayer = null;
+function drawMap(rs) {
+  const pts = rs.filter(r => num(r.lat) != null && num(r.lng) != null);
+  $('mapN').textContent = `${pts.length} จาก ${rs.length} รายการมีพิกัด`;
+  $('mapNote').textContent = (pts.length < rs.length ? 'ข้อมูลเก่าจากฟอร์มเดิมยังไม่มีพิกัด จะเริ่มเห็นจุดเมื่อกรอกผ่านฟอร์มใหม่หรือเพิ่มพิกัดย้อนหลัง ' : '') + 'สีหมุด: ฟ้า HDPE · แดง Steel · เขียว PVC · เหลือง DI · เทา อื่นๆ · สี่เหลี่ยมส้ม = นิคมฯ';
+  if (!HAS_MAP) return;
+  if (!dmap) { dmap = L.map('dmap').setView([13.6, 100.7], 7); L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19, attribution: '© OpenStreetMap' }).addTo(dmap); }
+  if (dlayer) dlayer.remove();
+  dlayer = L.featureGroup(pts.map(r => L.circleMarker([num(r.lat), num(r.lng)], { radius: 8, color: '#1a1a1a', weight: 2, fillColor: MAT_C[r.material] || '#d9d2ca', fillOpacity: 1 })
+    .bindPopup(`<b>${esc(r.ref)}</b><br>${esc(thDate(r.date))}<br>${esc(r.location)}<br>${esc(r.size_mm)} mm ${esc(r.material)} · ${esc(r.cause_cat)}`))).addTo(dmap);
+  // หมุดนิคมฯ (สี่เหลี่ยมสีม่วง) ของหน่วยงานที่อยู่ในขอบเขตที่เลือก
+  if (slayer) slayer.remove();
+  const scope = S.sites.filter(x => (!$('fSite').value || x.code === $('fSite').value) && siteCenter(x.code));
+  const icon = L.divIcon({ className: '', html: '<div style="width:16px;height:16px;background:#f2672e;border:3px solid #fff;border-radius:4px;box-shadow:0 0 0 1px #1a1a1a"></div>', iconSize: [16, 16], iconAnchor: [8, 8] });
+  slayer = L.featureGroup(scope.map(x => L.marker(siteCenter(x.code), { icon }).bindPopup(`<b>${esc(x.code)}</b><br>${esc(x.name || '')}${x.province ? '<br>จ.' + esc(x.province) : ''}<br>เหตุในช่วงนี้ ${rs.filter(r => r.site === x.code).length} ครั้ง`))).addTo(dmap);
+  if (pts.length) dmap.fitBounds(dlayer.getBounds().pad(0.2), { maxZoom: 16 });
+  else if (scope.length === 1) dmap.setView(siteCenter(scope[0].code), 14);
+  else if (scope.length) dmap.fitBounds(slayer.getBounds().pad(0.15));
+}
+
+function renderTable() {
+  const q = $('q').value.trim().toLowerCase();
+  const rs = filtered().filter(r => !q || [r.ref, r.location, r.cause, r.cause_cat].join(' ').toLowerCase().includes(q)).sort((a, b) => String(b.date).localeCompare(a.date));
+  const pages = Math.max(1, Math.ceil(rs.length / PER)); page = Math.min(page, pages - 1);
+  const badge = s => s === 'ปิดงาน' ? '<span class="fp-badge b-done">✓ ปิดงาน</span>' : s === 'รอดำเนินการ' ? '<span class="fp-badge b-open">! รอดำเนินการ</span>' : '<span class="fp-badge b-na">ไม่ระบุ</span>';
+  $('rows').innerHTML = rs.slice(page * PER, page * PER + PER).map(r => `<tr><td><b>${esc(r.ref)}</b></td><td style="white-space:nowrap">${esc(thDate(r.date))}</td><td>${esc(r.location)}</td>
+    <td style="white-space:nowrap">${esc(r.size_mm ? r.size_mm + ' mm' : '')} ${esc(r.material)}</td><td>${esc(r.cause_cat || categorize(r.cause))}<br><span class="hint">${esc(r.cause)}</span></td>
+    <td class="num">${cost(r) != null ? fmt(cost(r)) : '<span class="hint">' + (num(r.budget) != null ? 'งบ ' + fmt(num(r.budget)) : '–') + '</span>'}</td><td>${badge(r.status)}</td>
+    <td style="white-space:nowrap"><button class="fp-btn fp-btn--gold fp-btn--sm" type="button" data-pick="${esc(r.ref)}">ผลซ่อม</button> <button class="fp-btn fp-btn--neutral fp-btn--sm" type="button" data-edit="${esc(r.ref)}">แก้ไขที่แจ้ง</button></td></tr>`).join('') || '<tr><td colspan="8" class="empty">ไม่พบรายการ</td></tr>';
+  $('pg').textContent = `หน้า ${page + 1}/${pages} · ${rs.length} รายการ`;
+  $('prev').disabled = page === 0; $('next').disabled = page >= pages - 1;
+}
+$('rows').addEventListener('click', e => {
+  const p = e.target.closest('button[data-pick]'); if (p) return pickRepair(p.dataset.pick);
+  const b = e.target.closest('button[data-edit]'); if (!b) return;
+  const r = S.records.find(x => x.ref === b.dataset.edit); if (!r) return;
+  show('form'); loadIncident(r); window.scrollTo({ top: 0, behavior: 'smooth' });
+});
+$('q').oninput = () => { page = 0; renderTable(); };
+$('prev').onclick = () => { page--; renderTable(); }; $('next').onclick = () => { page++; renderTable(); };
+$('fSite').onchange = renderDash; $('fYear').onchange = renderDash;
+$('refresh').onclick = async () => {
+  try { await reload(); renderDash(); toast('อัปเดตข้อมูลล่าสุดแล้ว'); }
+  catch (e) { if (/^SESSION/.test(String(e.message))) showLogin('หมดเวลาใช้งาน กรุณาเข้าสู่ระบบใหม่'); else toast('โหลดข้อมูลไม่สำเร็จ: ' + (e.message || e), true); }
+};
+
+// ---------- เอกสารที่อัปโหลด ----------
+const filesOf = ref => S.uploads.filter(u => u.ref === ref);
+const fileLink = u => u.url && u.url !== '#' ? `<a href="${esc(u.url)}" target="_blank" rel="noopener">${esc(u.file_name || 'เปิดไฟล์')}</a>` : `<span>${esc(u.file_name)}</span>`;
+const upDate = v => /^\d{4}-\d{2}-\d{2}/.test(v || '') ? thDate(v) + (String(v).length > 10 ? ' ' + String(v).slice(11, 16) : '') : esc(v || '–');
+function renderDocs() {
+  const site = $('dSite').value, q = $('dq').value.trim().toLowerCase();
+  const recOf = ref => S.records.find(r => r.ref === ref) || {};
+  const all = S.uploads.filter(u => !site || u.site === site);
+  const list = all.filter(u => !q || [u.ref, u.file_name, recOf(u.ref).location].join(' ').toLowerCase().includes(q))
+    .sort((a, b) => String(b.uploaded_at).localeCompare(String(a.uploaded_at)));
+  const refs = new Set(all.map(u => u.ref));
+  const recs = S.records.filter(r => !site || r.site === site);
+  const noFile = recs.filter(r => r.status === 'ปิดงาน' && !refs.has(r.ref)).length;
+  $('dKpis').innerHTML = [
+    ['ไฟล์ทั้งหมด', fmt(all.length), site ? `ของ ${site}` : `${new Set(all.map(u => u.site)).size} หน่วยงาน`],
+    ['งานที่มีไฟล์แนบ', fmt(refs.size), `จาก ${fmt(recs.length)} งาน`],
+    ['ปิดงานแล้วแต่ยังไม่มีไฟล์', fmt(noFile), 'ควรอัปโหลดแบบฟอร์มเพิ่ม'],
+    ['อัปโหลดผ่านระบบใหม่', fmt(all.filter(u => u.source === 'webapp').length), `จากฟอร์มเดิม ${fmt(all.filter(u => u.source === 'ฟอร์มเดิม').length)} ไฟล์`]
+  ].map(([t, v, m]) => `<article class="fp-card"><h3 class="fp-card__title">${t}</h3><p class="fp-card__metric">${v}</p><p class="fp-card__meta">${esc(m)}</p></article>`).join('');
+  $('dN').textContent = `${list.length} ไฟล์`;
+  $('dRows').innerHTML = list.slice(0, 300).map(u => `<tr><td style="white-space:nowrap">${upDate(u.uploaded_at)}</td><td>${esc(u.site)}</td>
+    <td><button class="fp-btn fp-btn--neutral fp-btn--sm" type="button" data-pick="${esc(u.ref)}">${esc(u.ref)}</button></td><td>${esc(recOf(u.ref).location || '')}</td>
+    <td>${fileLink(u)}</td><td><span class="fp-badge ${u.source === 'webapp' ? 'b-done' : 'b-na'}">${u.source === 'webapp' ? 'ระบบใหม่' : esc(u.source)}</span></td></tr>`).join('')
+    || '<tr><td colspan="6" class="empty">ยังไม่มีไฟล์ที่อัปโหลด</td></tr>';
+}
+$('dSite').onchange = renderDocs; $('dq').oninput = renderDocs;
+$('dRows').addEventListener('click', e => { const b = e.target.closest('button[data-pick]'); if (b) pickRepair(b.dataset.pick); });
+
+// ---------- boot ----------
+async function reload(given) {
+  const d = given || await api('getAppData', S.token);
+  if (d.user) S.user = d.user;
+  S.sites = d.sites; S.causeCats = d.causeCats; S.records = d.records || []; S.uploads = d.uploads || [];
+  const years = [...new Set(S.records.map(r => r.date && +r.date.slice(0,4) + 543).filter(Boolean))].sort((a, b) => b - a);
+  const keepY = $('fYear').value, keepS = $('fSite').value;
+  $('fYear').innerHTML = '<option value="">ทุกปี</option>' + years.map(y => `<option>${y}</option>`).join(''); $('fYear').value = keepY;
+  const opts = S.sites.map(s => `<option value="${esc(s.code)}">${esc(s.code)}${s.name ? ' · ' + esc(s.name) : ''}</option>`).join('');
+  const allOpt = isAdmin() ? '<option value="">ทุกหน่วยงาน</option>' : '';
+  $('fSite').innerHTML = allOpt + opts; $('fSite').value = isAdmin() ? keepS : (S.sites[0] || {}).code || '';
+  const keepSite = $('site').value;
+  $('site').innerHTML = (isAdmin() ? '<option value="">เลือกหน่วยงาน</option>' : '') + opts;
+  $('site').value = isAdmin() ? keepSite : (S.sites[0] || {}).code || '';
+  const keepR = $('rSite').value, keepD = $('dSite').value;
+  $('dSite').innerHTML = allOpt + opts; $('dSite').value = isAdmin() ? keepD : $('dSite').value;
+  $('rSite').innerHTML = allOpt + opts; $('rSite').value = isAdmin() ? keepR : $('rSite').value;
+  if ($('cause_cat').options.length <= 1) $('cause_cat').innerHTML = '<option value="">เลือกหมวดสาเหตุ</option>' + S.causeCats.map(c => `<option>${esc(c)}</option>`).join('');
+  fillRepairOptions(true); renderPending();
+  if (!$('view-docs').hidden) renderDocs();
+}
+// ---------- เข้าสู่ระบบ ----------
+function setUserBar() {
+  const u = S.user;
+  $('userBar').hidden = !u;
+  if (!u) return;
+  $('userName').textContent = u.name || u.email;
+  $('userScope').textContent = u.role === 'admin' ? `${u.email} · ผู้ดูแล (ทุกหน่วยงาน)` : `${u.email} · หน่วยงาน ${u.site}`;
+}
+function showLogin(msg) {
+  S.user = null; S.token = null; S.records = []; S.uploads = [];
+  ['fSite','dSite','rSite','fYear','q','dq'].forEach(id => { $(id).value = ''; });
+  if (!msg) { clearForm(); $('rRef').value = ''; showOrigin(); }
+  try { sessionStorage.removeItem('pb_token'); } catch (e) {}
+  setUserBar();
+  $('tabs').hidden = true; $('app').classList.remove('authed'); VIEWS.forEach(v => $('view-'+v).hidden = true);
+  $('view-login').hidden = false;
+  $('lErr').hidden = !msg; $('lErr').textContent = msg || '';
+  if (!LIVE) $('lHint').textContent = 'พรีวิว: ผู้ดูแลใช้ admin1@example.com หรือ admin2@example.com ส่วนหน่วยงาน BPO ใช้ bpo@demo รหัสผ่าน 1234 ทุกบัญชี';
+  setTimeout(() => $('lEmail').focus(), 50);
+}
+let mapReady = false;
+async function enterApp(d) {
+  await reload(d);
+  setUserBar();
+  $('view-login').hidden = true; $('tabs').hidden = false; $('app').classList.add('authed');
+  const start = (location.hash || '').slice(1) || String(INITIAL_PAGE || 'form');
+  show(start);
+  if (mapReady) return;
+  mapReady = true;
+  if (!HAS_MAP) { await addJs('https://unpkg.com/leaflet@1.9.4/dist/leaflet.js'); HAS_MAP = typeof L !== 'undefined'; }
+  try { initFormMap(); } catch (e) { $('fmap').innerHTML = '<p class="empty">โหลดแผนที่ไม่ได้ กรอกหรือวางพิกัดด้านล่างแทน</p>'; }
+  if (HAS_MAP && !$('view-dashboard').hidden) renderDash();
+}
+$('lf').addEventListener('submit', async e => {
+  e.preventDefault();
+  const email = $('lEmail').value.trim(), password = $('lPw').value;
+  if (!email || !password) { $('lErr').textContent = 'กรอกอีเมลและรหัสผ่าน'; $('lErr').hidden = false; return; }
+  $('lBtn').disabled = true; $('lBtn').textContent = 'กำลังตรวจสอบ…';
+  try {
+    const r = await api('login', { email, password });
+    S.token = r.token; try { sessionStorage.setItem('pb_token', r.token); } catch (e) {}
+    $('lPw').value = ''; $('lErr').hidden = true;
+    await enterApp(r.data);
+  } catch (err) { $('lErr').textContent = String(err.message || err).replace(/^SESSION: /, ''); $('lErr').hidden = false; }
+  finally { $('lBtn').disabled = false; $('lBtn').textContent = 'เข้าสู่ระบบ'; }
+});
+$('logout').onclick = async () => { const t = S.token; showLogin(); try { await api('logout', t); } catch (e) {} };
+// หมดเวลาใช้งาน: แจ้งให้เข้าสู่ระบบใหม่
+window.addEventListener('unhandledrejection', e => { if (/^SESSION/.test(String(e.reason && e.reason.message))) showLogin('หมดเวลาใช้งาน กรุณาเข้าสู่ระบบใหม่'); });
+
+// ตรวจว่าวางไฟล์ครบทุกไฟล์และเป็นรุ่นเดียวกัน
+const CLIENT_VERSION = '2026-12-06-warm2';
+function versionProblem() {
+  const got = { 'Code.gs': typeof SERVER_VERSION === 'undefined' ? 'เก่า' : SERVER_VERSION,
+    'Index': ($('app') && $('app').dataset.version) || 'เก่า',
+    'Styles': getComputedStyle(document.documentElement).getPropertyValue('--app-version').trim().replace(/"/g, '') || 'เก่า',
+    'Script': CLIENT_VERSION };
+  const bad = Object.keys(got).filter(k => got[k] !== CLIENT_VERSION);
+  return bad.length ? 'ไฟล์ยังเป็นรุ่นเก่า: ' + bad.join(', ') + ' (ให้วางใหม่จากไฟล์ copy-paste ล่าสุดให้ครบ แล้ว Deploy เวอร์ชันใหม่)' : '';
+}
+(async () => {
+  $('demoNote').hidden = !!LIVE;
+  if (LIVE) { const vp = versionProblem(); if (vp) { const f = $('fatal'); f.hidden = false; f.textContent = vp; } }
+  $('date').value = todayISO();
+  if (!S.token) return showLogin();
+  try { await enterApp(); }
+  catch (e) { showLogin(/^SESSION/.test(String(e.message)) ? 'หมดเวลาใช้งาน กรุณาเข้าสู่ระบบใหม่' : 'โหลดข้อมูลไม่สำเร็จ: ' + (e.message || e)); }
+})();
+}

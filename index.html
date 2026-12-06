@@ -1,0 +1,37 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>บันทึกท่อแตก/ท่อรั่ว | GUSCO</title>
+<meta name="description" content="ระบบแจ้งเหตุท่อแตก/ท่อรั่ว บันทึกผลการซ่อม และ Dashboard ของระบบประปานิคมอุตสาหกรรม GUSCO">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<style>
+  html,body{margin:0;height:100%;background:#e9e3dc;font:400 14px/1.5 "Sarabun",system-ui,-apple-system,"Segoe UI",sans-serif;color:#1a1a1a}
+  iframe{display:block;width:100%;height:100%;border:0}
+  .open{position:fixed;right:16px;bottom:16px;z-index:2;display:inline-flex;align-items:center;gap:6px;padding:8px 16px;border-radius:999px;
+    background:#0e0e0e;color:#fff;text-decoration:none;font-weight:500;font-size:13px;box-shadow:0 2px 8px rgba(0,0,0,.18);opacity:.85}
+  .open:hover{opacity:1;background:#f2672e}
+  .msg{max-width:520px;margin:15vh auto;padding:28px;background:#f3eee8;border-radius:16px;text-align:center}
+  .msg a{display:inline-block;margin-top:12px;padding:10px 22px;border-radius:999px;background:#f2672e;color:#fff;text-decoration:none;font-weight:600}
+</style>
+</head>
+<body>
+<!-- ตัวแอปจริงอยู่บน Google Apps Script; หน้านี้แค่ครอบไว้ให้เปิดจาก GitHub Pages ได้ -->
+<iframe id="app" title="บันทึกท่อแตก/ท่อรั่ว" allow="geolocation" src="https://script.google.com/macros/s/AKfycbw-5cpEy3GCrbZ73SNSapCgQKyMcnIZZcZa4RhgR7e8pKdJtJ_uKeta4jECjoE-1CLX/exec"></iframe>
+<a class="open" id="open" href="https://script.google.com/macros/s/AKfycbw-5cpEy3GCrbZ73SNSapCgQKyMcnIZZcZa4RhgR7e8pKdJtJ_uKeta4jECjoE-1CLX/exec" target="_blank" rel="noopener">เปิดเต็มหน้าจอ ↗</a>
+<noscript><div class="msg">กรุณาเปิดระบบผ่านลิงก์นี้<br><a href="https://script.google.com/macros/s/AKfycbw-5cpEy3GCrbZ73SNSapCgQKyMcnIZZcZa4RhgR7e8pKdJtJ_uKeta4jECjoE-1CLX/exec">เปิดระบบบันทึกท่อแตก</a></div></noscript>
+<script>
+  // ส่งต่อ ?page=repair หรือ ?page=dashboard ไปให้แอป เช่น .../Pipe-burst-form/?page=dashboard
+  (function(){
+    var base = 'https://script.google.com/macros/s/AKfycbw-5cpEy3GCrbZ73SNSapCgQKyMcnIZZcZa4RhgR7e8pKdJtJ_uKeta4jECjoE-1CLX/exec';
+    var page = new URLSearchParams(location.search).get('page');
+    if (page && /^(form|repair|dashboard)$/.test(page)) {
+      var u = base + '?page=' + page;
+      document.getElementById('app').src = u;
+      document.getElementById('open').href = u;
+    }
+  })();
+</script>
+</body>
+</html>
